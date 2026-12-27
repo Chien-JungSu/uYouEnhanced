@@ -162,15 +162,10 @@ BOOL UYTFFRun(NSArray<NSString *> *arguments) {
             if (session) {
                 if ([session respondsToSelector:@selector(getReturnCode)]) {
                     id ret = ((id (*)(id, SEL))objc_msgSend)(session, @selector(getReturnCode));
-                    if ([ret respondsToSelector:@selector(isSuccess)]) {
-                        ok = ((BOOL (*)(id, SEL))objc_msgSend)(ret, @selector(isSuccess));
-                        if ([ret respondsToSelector:@selector(intValue)]) {
-                            rc = (long)[ret intValue];
-                        } else if ([ret respondsToSelector:@selector(getValue)]) {
-                            rc = (long)[(NSNumber *)ret integerValue];
-                        }
-                    } else if ([ret respondsToSelector:@selector(intValue)]) {
-                        rc = (long)[ret intValue];
+                    // FFmpegKit's ReturnCode only has -getValue. It isn't a number, and -isSuccess doesn't exist.
+                    SEL value = [ret respondsToSelector:@selector(getValue)] ? @selector(getValue) : @selector(intValue);
+                    if ([ret respondsToSelector:value]) {
+                        rc = ((int (*)(id, SEL))objc_msgSend)(ret, value);
                         ok = (rc == 0);
                     }
                 } else if ([session respondsToSelector:@selector(getState)]) {
