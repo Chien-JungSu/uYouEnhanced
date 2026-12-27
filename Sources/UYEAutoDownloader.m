@@ -67,6 +67,10 @@ static id detailsOf(UIViewController *player, NSString *videoID) {
 
 @implementation UYEAutoDownloader
 
++ (id)detailsOfVideoID:(NSString *)videoID inPlayer:(UIViewController *)player {
+    return detailsOf(player, videoID);
+}
+
 + (instancetype)sharedInstance {
     static UYEAutoDownloader *instance;
     static dispatch_once_t onceToken;

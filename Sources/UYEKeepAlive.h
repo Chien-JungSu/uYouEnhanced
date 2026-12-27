@@ -8,6 +8,11 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)stop;
 @end
 
+// Keeps the device from locking itself, in addition to when the app wants that. Main thread only.
+@interface UYEScreen : NSObject
+@property (class, nonatomic) BOOL staysOn;
+@end
+
 // Shows the progress of the downloads on the lock screen and in the Dynamic Island. Does nothing if iOS
 // can't do that, or if it is turned off. Main thread only.
 @interface UYEDownloadActivity : NSObject

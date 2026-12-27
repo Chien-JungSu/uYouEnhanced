@@ -1194,13 +1194,15 @@ static NSData *pictureOfVideo(NSURL *url, NSTimeInterval duration) {
 
 - (void)updateBackgroundWork {
     double now = uptime();
-    BOOL isBusy = NO, isActive = NO, hasToRetry = self.resolveTime > 0;
+    BOOL isBusy = NO, isActive = NO, isConverting = NO, hasToRetry = self.resolveTime > 0;
     for (UYEDownload *download in self.list) {
         if (![download isActive]) continue;
         isActive = YES;
         if (![download isWaiting] && !download.merger.isWaitingForForeground) isBusy = YES;
         if (download.retryTime > 0) hasToRetry = YES;
+        if (download.state == UYEDownloadStateProcessing && download.convertsVideo) isConverting = YES;
     }
+    UYEScreen.staysOn = isConverting; // Which stops when the device is locked
 
     if (isBusy) self.busyTime = now;
     BOOL staysAwake = isActive && (isBusy || (self.busyTime > 0 && now - self.busyTime < kWaitingTime));

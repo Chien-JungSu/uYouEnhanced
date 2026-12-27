@@ -7,6 +7,8 @@ NS_ASSUME_NONNULL_BEGIN
 @interface UYEAutoDownloader : NSObject
 + (instancetype)sharedInstance;
 - (void)settingsDidChange;
+// With title and author in the language of the app, nil if that player doesn't have them. For any view controller.
++ (nullable id)detailsOfVideoID:(NSString *)videoID inPlayer:(nullable UIViewController *)player;
 - (void)playerDidUpdate:(UIViewController *)player; // All the time while something plays, see UYEAutoDownload.x
 @end
 

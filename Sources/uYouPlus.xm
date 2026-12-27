@@ -428,6 +428,16 @@ static NSString *UYTCurrentVideoID(void) {
     return UYTReelVideoID(reel);
 }
 
+// Of the video in the player, which is somewhere above its controls
+static id UYTPlayingVideoDetails(YTMainAppControlsOverlayView *overlay, NSString *videoID) {
+    for (UIResponder *responder = overlay.nextResponder; responder; responder = responder.nextResponder) {
+        if (![responder isKindOfClass:[UIViewController class]]) continue;
+        id details = [UYEAutoDownloader detailsOfVideoID:videoID inPlayer:(UIViewController *)responder];
+        if (details) return details;
+    }
+    return nil;
+}
+
 static BOOL UYTPresentDownloadSheet(NSString *videoID) {
     if (!videoID.length) return NO;
     UIViewController *reel = UYTVisibleReelController();
@@ -441,6 +451,7 @@ static BOOL UYTPresentDownloadSheet(NSString *videoID) {
         [UYTPlayingVideoID(overlay) isEqualToString:videoID]) {
         originalMenu = ^{ UYTPresentuYouDownloadMenu(); };
     }
+    if (!details) details = UYTPlayingVideoDetails(overlay, videoID);
     UYTDebugInfo(@"[uYouPlus] download sheet for %@, short %d, uYou %d", videoID, isShort, originalMenu != nil);
     return [UYEDownloadSheet presentForVideoID:videoID
                                        isShort:isShort

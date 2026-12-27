@@ -236,9 +236,18 @@ static BOOL isMenuOfApp(UIViewController *controller) {
     self.tableView.tableHeaderView = header;
 }
 
+// The app has them in the user's language, which YouTube isn't asked for here
+- (NSString *)shownTitle {
+    return self.videoTitle.length > 0 ? self.videoTitle : self.info.title;
+}
+
+- (NSString *)shownAuthor {
+    return self.author.length > 0 ? self.author : self.info.author;
+}
+
 - (void)updateHeader {
-    NSString *title = self.info.title ?: self.videoTitle;
-    NSString *author = self.info.author ?: self.author;
+    NSString *title = [self shownTitle];
+    NSString *author = [self shownAuthor];
     self.titleLabel.text = title.length > 0 ? title : LOC(@"UYE_SHEET_TITLE");
     self.authorLabel.text = author;
     self.authorLabel.hidden = author.length == 0;
@@ -389,8 +398,8 @@ static BOOL isMenuOfApp(UIViewController *controller) {
     request.folder = self.folder;
     request.source = UYEDownloadSourceManual;
     request.allowsCellular = allowsCellular;
-    request.title = self.info.title ?: self.videoTitle;
-    request.author = self.info.author ?: self.author;
+    request.title = [self shownTitle];
+    request.author = [self shownAuthor];
     request.thumbnailURL = self.info.thumbnailURL ?: [self defaultThumbnailURL];
     request.info = self.info;
 
