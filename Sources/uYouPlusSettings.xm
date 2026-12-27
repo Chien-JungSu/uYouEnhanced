@@ -7,6 +7,9 @@
 #import "AppIconOptionsController.h"
 #import "UYTLog.h"
 #import "UYESettingsPage.h"
+#import "UYEAutoDownloader.h"
+#import "UYEDownloadManager.h"
+#import "UYEGlass.h"
 
 #define VERSION_STRING [[NSString stringWithFormat:@"%@", @(OS_STRINGIFY(TWEAK_VERSION))] stringByReplacingOccurrencesOfString:@"\"" withString:@""]
 #define SHOW_RELAUNCH_YT_SNACKBAR [[%c(GOOHUDManagerInternal) sharedInstance] showMessageMainThread:[%c(YTHUDMessage) messageWithText:LOC(@"RESTART_YOUTUBE")]]
@@ -943,6 +946,31 @@ NSString *cacheDescription = [NSString stringWithFormat:@"%@", GetCacheSize()];
         }
     ];
 
+    NSArray<NSNumber *> *downloadHeights = @[@2160, @1440, @1080, @720, @480, @360];
+    YTSettingsSectionItem *downloadQuality = [%c(YTSettingsSectionItem)
+        itemWithTitle:LOC(@"UYE_DOWNLOAD_QUALITY")
+        titleDescription:LOC(@"UYE_DOWNLOAD_QUALITY_DESC")
+        accessibilityIdentifier:nil
+        detailTextBlock:^NSString *() {
+            return [NSString stringWithFormat:@"%ldp", (long)[[NSUserDefaults standardUserDefaults] integerForKey:kUYEDownloadHeight]];
+        }
+        selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+            NSMutableArray<YTSettingsSectionItem *> *rows = [NSMutableArray array];
+            for (NSNumber *height in downloadHeights) {
+                [rows addObject:[YTSettingsSectionItemClass checkmarkItemWithTitle:[NSString stringWithFormat:@"%@p", height] titleDescription:nil selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+                    [[NSUserDefaults standardUserDefaults] setInteger:height.integerValue forKey:kUYEDownloadHeight];
+                    [UYESettingsPage reloadSettings:settingsViewController];
+                    return YES;
+                }]];
+            }
+            NSUInteger selected = [downloadHeights indexOfObject:@([[NSUserDefaults standardUserDefaults] integerForKey:kUYEDownloadHeight])];
+            if (selected == NSNotFound) selected = [downloadHeights indexOfObject:@1080];
+            YTSettingsPickerViewController *picker = [[%c(YTSettingsPickerViewController) alloc] initWithNavTitle:LOC(@"UYE_DOWNLOAD_QUALITY") pickerSectionTitle:nil rows:rows selectedItemIndex:selected parentResponder:[self parentResponder]];
+            [settingsViewController pushViewController:picker];
+            return YES;
+        }
+    ];
+
     #pragma mark - Categories
 
     NSMutableArray *pages = [NSMutableArray array];
@@ -974,6 +1002,22 @@ NSString *cacheDescription = [NSString stringWithFormat:@"%@", GetCacheSize()];
     SWITCH2(LOC(@"FULLSCREEN_TO_THE_RIGHT"), LOC(@"FULLSCREEN_TO_THE_RIGHT_DESC"), kFullscreenToTheRight);
     SWITCH2(LOC(@"DISABLE_PULL_TO_FULLSCREEN_GESTURE"), LOC(@"DISABLE_PULL_TO_FULLSCREEN_GESTURE_DESC"), kDisablePullToFull);
     SWITCH2(LOC(@"PINCH_TO_ZOOM"), LOC(@"PINCH_TO_ZOOM_DESC"), kPinchToZoom);
+
+    page = [UYESettingsPage pageWithTitle:LOC(@"UYE_SETTINGS_DOWNLOADS") subtitle:LOC(@"UYE_SETTINGS_DOWNLOADS_DESC") icon:YT_DOWNLOADS_OUTLINE];
+    [pages addObject:page];
+
+    group = [page addGroup:LOC(@"UYE_SETTINGS_DOWNLOADING")];
+    SWITCH(LOC(@"REPLACE_YT_DOWNLOAD_WITH_UYOU"), LOC(@"REPLACE_YT_DOWNLOAD_WITH_UYOU_DESC"), kReplaceYTDownloadWithuYou);
+    [group addItem:downloadQuality];
+    SWITCH(LOC(@"UYE_CELLULAR_DOWNLOAD"), LOC(@"UYE_CELLULAR_DOWNLOAD_DESC"), kUYECellularDownload, [[UYEDownloadManager sharedManager] settingsDidChange]);
+
+    group = [page addGroup:LOC(@"UYE_SETTINGS_AUTO_DOWNLOAD")];
+    SWITCH(LOC(@"UYE_AUTO_DOWNLOAD"), LOC(@"UYE_AUTO_DOWNLOAD_DESC"), kUYEAutoDownload, [[UYEAutoDownloader sharedInstance] settingsDidChange]);
+    SWITCH(LOC(@"UYE_AUTO_DOWNLOAD_AUDIO"), LOC(@"UYE_AUTO_DOWNLOAD_AUDIO_DESC"), kUYEAutoDownloadAudio, [[UYEAutoDownloader sharedInstance] settingsDidChange]);
+    SWITCH2(LOC(@"UYE_PLAYLIST_BUTTON"), LOC(@"UYE_PLAYLIST_BUTTON_DESC"), kUYEPlaylistButton);
+
+    group = [page addGroup:LOC(@"UYE_SETTINGS_OFFLINE")];
+    SWITCH2(LOC(@"UYE_DOWNLOADS_TAB"), LOC(@"UYE_DOWNLOADS_TAB_DESC"), kUYEDownloadsTab);
 
     page = [UYESettingsPage pageWithTitle:LOC(@"SETTINGS_PLAYER_CONTROLS") subtitle:LOC(@"SETTINGS_PLAYER_CONTROLS_DESC") icon:YT_TUNE];
     [pages addObject:page];
@@ -1018,7 +1062,6 @@ NSString *cacheDescription = [NSString stringWithFormat:@"%@", GetCacheSize()];
     [pages addObject:page];
 
     group = [page addGroup:LOC(@"SETTINGS_VIDEO_PAGE")];
-    SWITCH(LOC(@"REPLACE_YT_DOWNLOAD_WITH_UYOU"), LOC(@"REPLACE_YT_DOWNLOAD_WITH_UYOU_DESC"), kReplaceYTDownloadWithuYou);
     SWITCH(LOC(@"HIDE_COMMENT_PREVIEWS_UNDER_PLAYER"), LOC(@"HIDE_COMMENT_PREVIEWS_UNDER_PLAYER_DESC"), kHidePreviewCommentSection);
     SWITCH(LOC(@"HIDE_COMMENT_SECTION_BUTTON"), LOC(@"HIDE_COMMENT_SECTION_BUTTON_DESC"), kHideCommentSection);
     SWITCH3(
@@ -1139,6 +1182,13 @@ NSString *cacheDescription = [NSString stringWithFormat:@"%@", GetCacheSize()];
         });
     );
     [group addItem:lowContrastModeButton];
+
+    // Older systems don't have it
+    if (UYEGlass.isAvailable) {
+        group = [page addGroup:@"Liquid Glass"];
+        SWITCH2(@"Liquid Glass", LOC(@"UYE_LIQUID_GLASS_DESC"), kUYELiquidGlass);
+        SWITCH2(LOC(@"UYE_GLASS_TAB_BAR"), LOC(@"UYE_GLASS_TAB_BAR_DESC"), kUYEGlassTabBar);
+    }
 
     group = [page addGroup:LOC(@"SETTINGS_APP")];
     [group addLink:appIcon];

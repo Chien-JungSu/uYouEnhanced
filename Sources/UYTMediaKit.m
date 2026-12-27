@@ -10,7 +10,6 @@ static NSInteger UYTFFCachedBackend = -1;
 
 static NSString *UYTFFLoadFailure = nil;
 static NSString *UYTFFLoadedRoot = nil;
-static BOOL UYTFFProbed = NO;
 
 static NSString *UYTFFUnavailableReason(void);
 
@@ -54,10 +53,7 @@ static NSArray<NSString *> *UYTFFCandidateRoots(void) {
     return roots;
 }
 
-static void UYTFFProbe(void) {
-    if (UYTFFProbed) return;
-    UYTFFProbed = YES;
-
+static void UYTFFProbeOnce(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray<NSString *> *problems = [NSMutableArray array];
 
@@ -101,6 +97,12 @@ static void UYTFFProbe(void) {
     if (UYTFFCachedBackend == UYTFFBackendNone) {
         UYTFFLoadFailure = problems.count ? [problems componentsJoinedByString:@"; "] : @"no ffmpeg frameworks found";
     }
+}
+
+// Several downloads can ask at the same time
+static void UYTFFProbe(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ UYTFFProbeOnce(); });
 }
 
 NSInteger UYTFFActiveBackend(void) {
@@ -218,6 +220,86 @@ BOOL UYTFFRun(NSArray<NSString *> *arguments) {
                      detail.length ? [@" -> " stringByAppendingString:detail] : @"");
     }
     return ok;
+}
+
+static NSString *UYTFFTail(NSString *output) {
+    if (![output isKindOfClass:[NSString class]] || !output.length) return @"";
+    NSArray<NSString *> *lines = [[output stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSUInteger take = MIN((NSUInteger)4, lines.count);
+    return [@" -> " stringByAppendingString:[[lines subarrayWithRange:NSMakeRange(lines.count - take, take)] componentsJoinedByString:@" | "]];
+}
+
+BOOL UYTFFRunWhile(NSArray<NSString *> *arguments, BOOL (^shouldContinue)(void), void (^progress)(double seconds)) {
+    UYTFFProbe();
+    if (!shouldContinue()) return NO;
+
+    Class kitClass = objc_getClass("FFmpegKit");
+    SEL execute = @selector(executeWithArgumentsAsync:withCompleteCallback:withLogCallback:withStatisticsCallback:);
+    // The older one can only do it without all that
+    if (UYTFFCachedBackend != UYTFFBackendKitNext || ![kitClass respondsToSelector:execute]) {
+        return UYTFFRun(arguments) && shouldContinue();
+    }
+
+    NSString *command = UYTFFCommandLine(arguments);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    void (^didComplete)(id) = ^(id session) {
+        dispatch_semaphore_signal(done);
+    };
+    void (^didProgress)(id) = ^(id statistics) {
+        if (progress && [statistics respondsToSelector:@selector(getTime)]) {
+            progress(((double (*)(id, SEL))objc_msgSend)(statistics, @selector(getTime)) / 1000);
+        }
+    };
+
+    @try {
+        id session = ((id (*)(id, SEL, NSArray *, id, id, id))objc_msgSend)(kitClass, execute, arguments, didComplete, nil, didProgress);
+        if (!session) return NO;
+        BOOL isCancelled = NO;
+        while (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0) {
+            if (!isCancelled && shouldContinue()) continue;
+            isCancelled = YES;
+            // More than once, because it is forgotten if the session hasn't really started yet
+            long sessionID = ((long (*)(id, SEL))objc_msgSend)(session, @selector(getSessionId));
+            ((void (*)(id, SEL, long))objc_msgSend)(kitClass, @selector(cancel:), sessionID);
+        }
+        if (isCancelled) {
+            UYTDebugInfo(@"[uYouPatches] ffmpeg cancelled: %@", command);
+            return NO;
+        }
+
+        id code = ((id (*)(id, SEL))objc_msgSend)(session, @selector(getReturnCode));
+        BOOL ok = code && ((BOOL (*)(id, SEL))objc_msgSend)(code, @selector(isValueSuccess));
+        if (ok) {
+            UYTDebugInfo(@"[uYouPatches] ffmpeg ok: %@", command);
+        } else {
+            UYTDebugWarn(@"[uYouPatches] ffmpeg FAILED (%@): %@%@", code, command,
+                         UYTFFTail(((id (*)(id, SEL))objc_msgSend)(session, @selector(getOutput))));
+        }
+        return ok;
+    } @catch (NSException *e) {
+        UYTDebugErr(@"[uYouPatches] ffmpeg threw while running: %@ (%@)", command, e);
+        return NO;
+    }
+}
+
+static BOOL UYTFFHasCodec(NSString *name, const char *finder) {
+    UYTFFProbe();
+    if (UYTFFCachedBackend == UYTFFBackendNone || !name.length) return NO;
+    void *library = RTLD_DEFAULT;
+    if (UYTFFLoadedRoot) {
+        library = dlopen(UYTFFBinaryPath(UYTFFLoadedRoot, @"libavcodec").fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD) ?: RTLD_DEFAULT;
+    }
+    const void *(*find)(const char *) = (const void *(*)(const char *))dlsym(library, finder);
+    return find && find(name.UTF8String) != NULL;
+}
+
+BOOL UYTFFHasEncoder(NSString *name) {
+    return UYTFFHasCodec(name, "avcodec_find_encoder_by_name");
+}
+
+BOOL UYTFFHasDecoder(NSString *name) {
+    return UYTFFHasCodec(name, "avcodec_find_decoder_by_name");
 }
 
 static BOOL UYTOutputIsUsable(NSString *path) {

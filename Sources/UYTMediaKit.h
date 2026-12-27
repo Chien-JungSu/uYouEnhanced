@@ -17,6 +17,14 @@ NSInteger UYTFFActiveBackend(void);
 
 BOOL UYTFFRun(NSArray<NSString *> *arguments);
 
+// Like UYTFFRun, for things that take long. The block is asked a few times a second whether to go on, the progress
+// is the position in the output in seconds. Not on the main thread.
+BOOL UYTFFRunWhile(NSArray<NSString *> *arguments, BOOL (^shouldContinue)(void), void (^ _Nullable progress)(double seconds));
+
+// Which ones there are depends on how FFmpeg was built. Loads it, so not on the main thread.
+BOOL UYTFFHasEncoder(NSString *name);
+BOOL UYTFFHasDecoder(NSString *name);
+
 BOOL UYTFileLooksLikeWebm(NSString *path);
 
 BOOL UYTFFConvertWebmAudioToM4a(NSString *webmPath, NSString *m4aPath);

@@ -3,6 +3,8 @@
 #import "uYouPlusPatches.h"
 #import "uYouPatches.h"
 #import "DownloadPipeline.h"
+#import "UYEAutoDownloader.h"
+#import "UYEDownloadsPage.h"
 #import <objc/message.h>
 #import <YouTubeHeader/YTReelPlayerViewController.h>
 #import <YouTubeHeader/YTReelHeaderView.h>
@@ -250,9 +252,7 @@ YTMainAppControlsOverlayView *controlsOverlayView;
 %end
 
 static YTMainAppControlsOverlayView *UYTCurrentControlsOverlay(void) {
-    if (controlsOverlayView && [controlsOverlayView respondsToSelector:@selector(uYou)]) {
-        return controlsOverlayView;
-    }
+    if (controlsOverlayView.window) return controlsOverlayView;
     @try {
         Class overlayCls = %c(YTMainAppControlsOverlayView);
         if (!overlayCls) return nil;
@@ -261,15 +261,12 @@ static YTMainAppControlsOverlayView *UYTCurrentControlsOverlay(void) {
             NSUInteger i = 0;
             while (i < queue.count) {
                 UIView *v = queue[i++];
-                if ([v isKindOfClass:overlayCls]) {
-                    YTMainAppControlsOverlayView *overlay = (YTMainAppControlsOverlayView *)v;
-                    if ([overlay respondsToSelector:@selector(uYou)]) return overlay;
-                }
+                if ([v isKindOfClass:overlayCls]) return (YTMainAppControlsOverlayView *)v;
                 [queue addObjectsFromArray:v.subviews];
             }
         }
     } @catch (NSException *e) {}
-    return nil;
+    return controlsOverlayView;
 }
 
 BOOL UYTStringLooksLikeDownloadSheet(NSString *text) {
@@ -341,6 +338,8 @@ static void UYTDismissUpsellControllerForView(UIView *view) {
     }
 }
 
+static BOOL opensuYouMenu; // The hook of -uYou opens the download sheet otherwise
+
 BOOL UYTPresentuYouDownloadMenu(void) {
     static BOOL presenting = NO;
     if (presenting) {
@@ -357,9 +356,12 @@ BOOL UYTPresentuYouDownloadMenu(void) {
     presenting = YES;
     @try {
         UYTDebugInfo(@"[uYouPlus] download reroute -> uYou download menu");
+        opensuYouMenu = YES;
         [overlay uYou];
+        opensuYouMenu = NO;
     } @catch (NSException *e) {
         UYTDebugWarn(@"[uYouPlus] presenting uYou download menu failed: %@", e);
+        opensuYouMenu = NO;
         presenting = NO;
         return NO;
     }
@@ -368,6 +370,99 @@ BOOL UYTPresentuYouDownloadMenu(void) {
         presenting = NO;
     });
     return YES;
+}
+
+static BOOL UYTIsReelController(id object);
+static NSString *UYTReelVideoID(id reel);
+static id UYTShortsVideoDetails(id reel);
+static NSString *UYTShortsStringValue(id object, NSString *key);
+static NSString *UYTPlayingVideoID(YTMainAppControlsOverlayView *overlay);
+
+// The Short on screen. The ones before and after it are loaded as well, but aren't in the middle.
+static UIViewController *UYTVisibleReelController(void) {
+    BOOL (^isVisible)(id) = ^BOOL(id controller) {
+        if (!UYTIsReelController(controller) || ![controller isKindOfClass:[UIViewController class]]) return NO;
+        UIView *view = ((UIViewController *)controller).viewIfLoaded;
+        UIWindow *window = view.window;
+        if (!window || !UYTReelVideoID(controller)) return NO;
+        CGPoint middle = CGPointMake(CGRectGetMidX(window.bounds), CGRectGetMidY(window.bounds));
+        return CGRectContainsPoint([view convertRect:view.bounds toView:window], middle);
+    };
+    @try {
+        SEL current = NSSelectorFromString(@"currentItemController");
+        NSMutableOrderedSet<UIViewController *> *controllers = [NSMutableOrderedSet orderedSet];
+        for (UIWindow *window in UYTCandidateWindows()) {
+            if (window.rootViewController) [controllers addObject:window.rootViewController];
+        }
+        for (NSUInteger i = 0; i < controllers.count; i++) {
+            UIViewController *controller = controllers[i];
+            if ([controller respondsToSelector:current]) {
+                id item = ((id (*)(id, SEL))objc_msgSend)(controller, current);
+                if (isVisible(item)) return item;
+            }
+            if (isVisible(controller)) return controller;
+            [controllers addObjectsFromArray:controller.childViewControllers];
+            if (controller.presentedViewController) [controllers addObject:controller.presentedViewController];
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+static BOOL UYTIsInFrontOf(UIView *view, UIView *other) {
+    while (view.superview && ![other isDescendantOfView:view.superview]) view = view.superview;
+    UIView *parent = view.superview;
+    if (!parent) return NO;
+    while (other && other.superview != parent) other = other.superview;
+    return other && [parent.subviews indexOfObject:view] > [parent.subviews indexOfObject:other];
+}
+
+// What the user looks at: a Short, or the video in the player
+static NSString *UYTCurrentVideoID(void) {
+    YTMainAppControlsOverlayView *overlay = UYTCurrentControlsOverlay();
+    NSString *playingID = overlay.window ? UYTPlayingVideoID(overlay) : nil;
+    UIViewController *reel = UYTVisibleReelController();
+    if (!reel) return playingID;
+    // The small player can be in front of a Short
+    BOOL isPlayerOpen = [overlay convertRect:overlay.bounds toView:nil].size.width > overlay.window.bounds.size.width * 0.6;
+    if (playingID && isPlayerOpen && UYTIsInFrontOf(overlay, reel.view)) return playingID;
+    return UYTReelVideoID(reel);
+}
+
+static BOOL UYTPresentDownloadSheet(NSString *videoID) {
+    if (!videoID.length) return NO;
+    UIViewController *reel = UYTVisibleReelController();
+    BOOL isShort = [UYTReelVideoID(reel) isEqualToString:videoID];
+    id details = isShort ? UYTShortsVideoDetails(reel) : nil;
+
+    // uYou's menu only knows the video in the player
+    YTMainAppControlsOverlayView *overlay = UYTCurrentControlsOverlay();
+    void (^originalMenu)(void) = nil;
+    if (overlay.window && [overlay respondsToSelector:@selector(uYou)] &&
+        [UYTPlayingVideoID(overlay) isEqualToString:videoID]) {
+        originalMenu = ^{ UYTPresentuYouDownloadMenu(); };
+    }
+    UYTDebugInfo(@"[uYouPlus] download sheet for %@, short %d, uYou %d", videoID, isShort, originalMenu != nil);
+    return [UYEDownloadSheet presentForVideoID:videoID
+                                       isShort:isShort
+                                         title:UYTShortsStringValue(details, @"title")
+                                        author:UYTShortsStringValue(details, @"author")
+                                      fromView:nil
+                                  originalMenu:originalMenu];
+}
+
+// For a command or menu of YouTube that is about downloading. Its text has the ID of the video in it, or it is
+// about the one on screen. Declared in uYouPlusPatches.xm as well.
+BOOL UYTPresentDownload(NSString *text) {
+    if (!UYTCurrentControlsOverlay()) return NO;
+    NSMutableSet<NSString *> *videoIDs = [NSMutableSet set];
+    if (text.length) {
+        NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"\\bvideo_id: \"([A-Za-z0-9_-]{11})\"" options:0 error:nil];
+        for (NSTextCheckingResult *match in [regex matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
+            [videoIDs addObject:[text substringWithRange:[match rangeAtIndex:1]]];
+        }
+    }
+    NSString *videoID = videoIDs.count == 1 ? videoIDs.anyObject : UYTCurrentVideoID();
+    return UYTPresentDownloadSheet(videoID) || UYTPresentuYouDownloadMenu();
 }
 
 %hook YTElementsDefaultSheetController
@@ -427,7 +522,7 @@ BOOL UYTPresentuYouDownloadMenu(void) {
         }
 
         if (isDownloadSheet) {
-            if (UYTPresentuYouDownloadMenu()) {
+            if (UYTPresentDownload([showCommand description])) {
                 UYTDebugInfo(@"[uYouPlus] intercepted download sheet%s",
                              elementMatched ? "" : " (sheetId)");
                 return;
@@ -440,14 +535,33 @@ BOOL UYTPresentuYouDownloadMenu(void) {
 }
 %end
 
-// Replace YouTube's offline/download button event with the uYou menu when the
-// user enabled that option. This covers the path that never reaches the action
-// sheet (and therefore showed the Premium popup).
+// The event is made with the ID of the video, and has no method that returns it
+static NSString *UYTOfflineEventVideoID(id event) {
+    for (Class eventClass = [event class]; eventClass && eventClass != [NSObject class]; eventClass = class_getSuperclass(eventClass)) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(eventClass, &count);
+        NSString *videoID = nil;
+        for (unsigned int i = 0; i < count && !videoID; i++) {
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            const char *name = ivar_getName(ivars[i]);
+            if (!type || !name || strcmp(type, "@\"NSString\"") || !strcasestr(name, "video")) continue;
+            id value = object_getIvar(event, ivars[i]);
+            if ([value isKindOfClass:[NSString class]] && [value length] == 11) videoID = value;
+        }
+        free(ivars);
+        if (videoID) return videoID;
+    }
+    return nil;
+}
+
+// Replace YouTube's offline/download button event with the download sheet when
+// the user enabled that option. This covers the path that never reaches the
+// action sheet (and therefore showed the Premium popup).
 %hook YTOfflineButtonPressedResponderEvent
 - (void)send {
     if (IS_ENABLED(kReplaceYTDownloadWithuYou)) {
-        if (UYTPresentuYouDownloadMenu()) {
-            UYTDebugInfo(@"[uYouPlus] offline button event -> uYou download menu");
+        if (UYTPresentDownloadSheet(UYTOfflineEventVideoID(self)) || UYTPresentDownload(nil)) {
+            UYTDebugInfo(@"[uYouPlus] offline button event -> download sheet");
             return;
         }
         UYTDebugWarn(@"[uYouPlus] offline button event: no controls overlay, passing through");
@@ -459,9 +573,8 @@ BOOL UYTPresentuYouDownloadMenu(void) {
 // YouTube 21.x sends its Download button (and Download in a video's menu) to
 // YTOfflineVideoEndpointCommandHandlerImpl as an offlineVideoEndpoint. That
 // handler is what opens the Premium upsell, or the quality dialog for Premium
-// accounts, so open uYou's menu there instead and neither appears (#991).
-static id UYTOfflineVideoEndpoint(id command) {
-    Class endpointClass = %c(YTIOfflineVideoEndpoint);
+// accounts, so open the download sheet there instead and neither appears (#991).
+static id UYTOfflineEndpoint(id command, Class endpointClass) {
     if (!endpointClass || !command) return nil;
     if ([command isKindOfClass:endpointClass]) return command;
     @try {
@@ -519,7 +632,7 @@ static NSString *UYTPlayingVideoID(YTMainAppControlsOverlayView *overlay) {
 
 static BOOL UYTRerouteOfflineVideoCommand(id command) {
     if (!IS_ENABLED(kReplaceYTDownloadWithuYou)) return NO;
-    id endpoint = UYTOfflineVideoEndpoint(command);
+    id endpoint = UYTOfflineEndpoint(command, %c(YTIOfflineVideoEndpoint));
     if (!endpoint) return NO;
 
     // OfflineVideoActionType: Unknown 0, Add 1, DownloadImmediately 6 and
@@ -529,18 +642,10 @@ static BOOL UYTRerouteOfflineVideoCommand(id command) {
         ? ((int (*)(id, SEL))objc_msgSend)(endpoint, @selector(action)) : 0;
     if (action != 0 && action != 1 && action != 6 && action != 11) return NO;
 
-    // uYou's menu downloads the video in the player. Leave Download on any
-    // other video (e.g. from a feed item's menu) to YouTube.
-    YTMainAppControlsOverlayView *overlay = UYTCurrentControlsOverlay();
-    NSString *playingID = overlay.window ? UYTPlayingVideoID(overlay) : nil;
     NSString *videoID = UYTOfflineEndpointVideoID(endpoint);
-    if (!playingID || !videoID || ![videoID isEqualToString:playingID]) {
-        UYTDebugInfo(@"[uYouPlus] offline endpoint for %@ (playing %@): YouTube handles it", videoID, playingID);
-        return NO;
-    }
-    if (!UYTPresentuYouDownloadMenu()) return NO;
-    UYTDebugInfo(@"[uYouPlus] offline endpoint for %@ -> uYou download menu", videoID);
-    return YES;
+    if (UYTPresentDownloadSheet(videoID)) return YES;
+    UYTDebugInfo(@"[uYouPlus] offline endpoint for %@: YouTube handles it", videoID);
+    return NO;
 }
 
 %hook YTOfflineVideoEndpointCommandHandlerImpl
@@ -561,8 +666,8 @@ static BOOL UYTRerouteOfflineVideoCommand(id command) {
 - (void)executeWithCommandContext:(ELMCommandContext *)context handler:(id)handler {
     if (IS_ENABLED(kReplaceYTDownloadWithuYou)) {
         NSString *desc = [self description] ?: @"";
-        if (UYTStringLooksLikeDownloadSheet(desc) && UYTPresentuYouDownloadMenu()) {
-            UYTDebugInfo(@"[uYouPlus] intercepted update-download sheet -> uYou download menu");
+        if (UYTStringLooksLikeDownloadSheet(desc) && UYTPresentDownload(desc)) {
+            UYTDebugInfo(@"[uYouPlus] intercepted update-download sheet");
             return;
         }
     }
@@ -574,8 +679,8 @@ static BOOL UYTRerouteOfflineVideoCommand(id command) {
 - (void)handleTap {
     if (IS_ENABLED(kReplaceYTDownloadWithuYou)) {
         NSString *desc = [self description] ?: @"";
-        if (UYTStringLooksLikeDownloadSheet(desc) && UYTPresentuYouDownloadMenu()) {
-            UYTDebugInfo(@"[uYouPlus] intercepted download tap -> uYou download menu");
+        if (UYTStringLooksLikeDownloadSheet(desc) && UYTPresentDownload(desc)) {
+            UYTDebugInfo(@"[uYouPlus] intercepted download tap");
             return;
         }
     }
@@ -1256,7 +1361,7 @@ static BOOL UYTShortsVersionCheck(void) {
     return [cur compare:kYouTubeRequiredVersionForShorts options:NSNumericSearch] != NSOrderedAscending;
 }
 
-static void UYTLaunchShortsDownload(UIView *sourceView) {
+static void UYTLaunchShortsDownload(UIView *sourceView, BOOL usesuYou) {
     @try {
         if (!UYTShortsVersionCheck()) {
             UYTDebugInfo(@"[uYouPlus] Shorts: YouTube version < 21.15.4, using original uYou behavior");
@@ -1288,6 +1393,13 @@ static void UYTLaunchShortsDownload(UIView *sourceView) {
             : nil;
 
         __weak UIView *weakSourceView = sourceView;
+        if (!usesuYou && IS_ENABLED(kReplaceYTDownloadWithuYou) &&
+            [UYEDownloadSheet presentForVideoID:videoID
+                                        isShort:YES
+                                          title:[title isEqualToString:videoID] ? nil : title
+                                         author:channel
+                                       fromView:sourceView
+                                   originalMenu:^{ UYTLaunchShortsDownload(weakSourceView, YES); }]) return;
         [UYTDownloadPipeline fetchFormatsForVideoID:videoID
                                          isShorts:YES
                                          progress:nil
@@ -1374,12 +1486,12 @@ static void UYTLaunchShortsDownload(UIView *sourceView) {
 }
 %new
 - (void)uYouEnhancedDownloadTapped:(id)sender {
-    UYTLaunchShortsDownload(self);
+    UYTLaunchShortsDownload(self, NO);
 }
 // Kept for compatibility with older uYou builds that still target this action.
 %new
 - (void)uYouDownloadButtonTapped:(id)sender {
-    UYTLaunchShortsDownload(self);
+    UYTLaunchShortsDownload(self, NO);
 }
 %end
 
@@ -1518,6 +1630,59 @@ static void UYTLaunchShortsDownload(UIView *sourceView) {
 }
 %end
 
+%end
+
+// uYou's button in the player. Its menu is the last row of the download sheet.
+%group guYouButton
+%hook YTMainAppControlsOverlayView
+- (void)uYou {
+    if (!opensuYouMenu && IS_ENABLED(kReplaceYTDownloadWithuYou) && UYTPresentDownloadSheet(UYTPlayingVideoID(self))) return;
+    %orig;
+}
+%end
+%end
+
+// The numbers of the actions of a playlist aren't known, so this looks for the name of the one that downloads it
+static BOOL UYTReroutePlaylistCommand(id command) {
+    if (!IS_ENABLED(kReplaceYTDownloadWithuYou)) return NO;
+    id endpoint = UYTOfflineEndpoint(command, %c(YTIOfflinePlaylistEndpoint));
+    if (![endpoint respondsToSelector:@selector(action)] || ![endpoint respondsToSelector:@selector(playlistId)]) return NO;
+    NSString *action = nil;
+    NSString *playlistID = nil;
+    @try {
+        int number = ((int (*)(id, SEL))objc_msgSend)(endpoint, @selector(action));
+        id field = ((id (*)(id, SEL, id))objc_msgSend)([(GPBMessage *)endpoint descriptor], NSSelectorFromString(@"fieldWithName:"), @"action");
+        id values = ((id (*)(id, SEL))objc_msgSend)(field, NSSelectorFromString(@"enumDescriptor"));
+        action = ((id (*)(id, SEL, int))objc_msgSend)(values, NSSelectorFromString(@"enumNameForValue:"), number);
+        playlistID = ((id (*)(id, SEL))objc_msgSend)(endpoint, @selector(playlistId));
+    } @catch (NSException *e) {}
+    UYTDebugInfo(@"[uYouPlus] offline playlist endpoint, action %@", action);
+    if (![action hasSuffix:@"Add"] || ![playlistID isKindOfClass:[NSString class]] || !playlistID.length) return NO;
+
+    // The menu that it was chosen in closes first
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIViewController *controller = [%c(YTUIUtils) topViewControllerForPresenting];
+        if (controller) [[UYEPlaylistDownloader sharedInstance] startWithPlaylist:playlistID fromController:controller];
+    });
+    return YES;
+}
+
+%group gOfflinePlaylist
+%hook UYEOfflinePlaylistHandler
+- (void)executeWithCommand:(id)command entry:(id)entry fromView:(id)fromView sender:(id)sender {
+    if (UYTReroutePlaylistCommand(command)) return;
+    %orig;
+}
+%end
+%end
+
+%group gOfflinePlaylistWithCompletion
+%hook UYEOfflinePlaylistHandler
+- (void)executeWithCommand:(id)command entry:(id)entry fromView:(id)fromView sender:(id)sender completionBlock:(id)completionBlock {
+    if (UYTReroutePlaylistCommand(command)) return;
+    %orig;
+}
+%end
 %end
 
 %group gDisableResumeToShorts
@@ -3055,7 +3220,7 @@ static const void *UYTDownloadDialogHandledKey = &UYTDownloadDialogHandledKey;
     %orig;
 
     // Fallback for YouTube 21.x download dialogs that bypass the ELM command
-    // hooks: replace the Premium upsell with uYou's download menu once.
+    // hooks: replace the Premium upsell with the download sheet once.
     if (IS_ENABLED(kReplaceYTDownloadWithuYou)) {
         NSString *ident = self.accessibilityIdentifier;
         if ([ident isEqualToString:@"id.add_to.offline.selection.dialog"] ||
@@ -3063,9 +3228,17 @@ static const void *UYTDownloadDialogHandledKey = &UYTDownloadDialogHandledKey;
             if (!objc_getAssociatedObject(self, UYTDownloadDialogHandledKey)) {
                 objc_setAssociatedObject(self, UYTDownloadDialogHandledKey, @YES,
                                          OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                UYTDebugInfo(@"[uYouPlus] download dialog appeared (%@) -> uYou download menu", ident);
+                UYTDebugInfo(@"[uYouPlus] download dialog appeared (%@)", ident);
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (UYTPresentuYouDownloadMenu()) {
+                    NSString *videoID = UYTCurrentVideoID();
+                    if (videoID) {
+                        // Closing the upsell would close a sheet on top of it as well,
+                        // so it goes first, which only works once it has appeared.
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            UYTDismissUpsellControllerForView(self);
+                            UYTPresentDownloadSheet(videoID);
+                        });
+                    } else if (UYTPresentuYouDownloadMenu()) {
                         // Dismiss only the confirmed Premium upsell after uYou
                         // has had a chance to present. Never hide the row first.
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -3527,6 +3700,23 @@ static UILabel *UYEDurationLabel(YTInlinePlayerBarContainerView *bar, SEL _cmd) 
 // dlopen([[NSString stringWithFormat:@"%@/Frameworks/uYou.dylib", [[NSBundle mainBundle] bundlePath]] UTF8String], RTLD_LAZY);
     %init;
     %init(gAlwaysOn);
+    for (NSString *name in @[@"YTOfflinePlaylistEndpointCommandHandlerImpl", @"YTOfflinePlaylistEndpointCommandHandler"]) {
+        Class handlerClass = NSClassFromString(name);
+        if (!handlerClass) continue;
+        if ([handlerClass instancesRespondToSelector:@selector(executeWithCommand:entry:fromView:sender:)]) {
+            %init(gOfflinePlaylist, UYEOfflinePlaylistHandler = handlerClass);
+        }
+        if ([handlerClass instancesRespondToSelector:@selector(executeWithCommand:entry:fromView:sender:completionBlock:)]) {
+            %init(gOfflinePlaylistWithCompletion, UYEOfflinePlaylistHandler = handlerClass);
+        }
+        break;
+    }
+    // uYou adds its method when it is loaded, which can be after this
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([%c(YTMainAppControlsOverlayView) instancesRespondToSelector:@selector(uYou)]) {
+            %init(guYouButton);
+        }
+    });
     %init(gMisc1);
     %init(gMisc1b);
     %init(gMisc1c);

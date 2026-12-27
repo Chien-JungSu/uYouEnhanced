@@ -69,6 +69,48 @@ static NSString *UYTIOSModel(void) {
 }
 @end
 
+@implementation UYTVideoDetails
+@end
+
+// Numbers in the response are often strings
+static long long UYTNumberValue(id value) {
+    return [value respondsToSelector:@selector(longLongValue)] ? [value longLongValue] : 0;
+}
+
+static NSString *UYTStringValue(id value) {
+    return [value isKindOfClass:[NSString class]] && [value length] ? value : nil;
+}
+
+static UYTVideoDetails *UYTVideoDetailsFromResponse(NSDictionary *json, NSInteger clientIndex) {
+    UYTVideoDetails *details = [[UYTVideoDetails alloc] init];
+    details.clientIndex = clientIndex;
+
+    NSDictionary *playability = [json[@"playabilityStatus"] isKindOfClass:[NSDictionary class]] ? json[@"playabilityStatus"] : nil;
+    details.playabilityStatus = UYTStringValue(playability[@"status"]);
+    details.playabilityReason = UYTStringValue(playability[@"reason"]);
+
+    NSDictionary *video = [json[@"videoDetails"] isKindOfClass:[NSDictionary class]] ? json[@"videoDetails"] : nil;
+    details.title = UYTStringValue(video[@"title"]);
+    details.author = UYTStringValue(video[@"author"]);
+    details.channelID = UYTStringValue(video[@"channelId"]);
+    details.duration = UYTNumberValue(video[@"lengthSeconds"]);
+    details.isLive = UYTNumberValue(video[@"isLive"]) != 0 || UYTNumberValue(video[@"isPostLiveDvr"]) != 0;
+    details.isUpcoming = UYTNumberValue(video[@"isUpcoming"]) != 0;
+
+    NSDictionary *thumbnail = [video[@"thumbnail"] isKindOfClass:[NSDictionary class]] ? video[@"thumbnail"] : nil;
+    NSArray *thumbnails = [thumbnail[@"thumbnails"] isKindOfClass:[NSArray class]] ? thumbnail[@"thumbnails"] : nil;
+    long long widest = -1;
+    for (NSDictionary *candidate in thumbnails) {
+        if (![candidate isKindOfClass:[NSDictionary class]]) continue;
+        long long width = UYTNumberValue(candidate[@"width"]);
+        NSString *url = UYTStringValue(candidate[@"url"]);
+        if (!url || width <= widest) continue;
+        widest = width;
+        details.thumbnailURL = url;
+    }
+    return details;
+}
+
 // hasVideo/hasAudio come from WHICH LIST the format arrived in, not a
 // qualityLabel probe (raw adaptiveFormats have none - the old test misflagged
 // video-only formats, so the audio slot could get the whole video).
@@ -83,7 +125,8 @@ static UYTStreamFormat *UYTStreamFormatFromDict(NSDictionary *f, NSString *url, 
     // with the same itag/bitrate. Without this the first one (often a dub) wins.
     NSString *xtags = @"";
     NSURLComponents *urlParts = [NSURLComponents componentsWithString:url ?: @""];
-    for (NSURLQueryItem *q in urlParts.queryItems ?: @[]) {
+    NSArray<NSURLQueryItem *> *urlQuery = urlParts.queryItems ?: @[];
+    for (NSURLQueryItem *q in urlQuery) {
         if ([q.name isEqualToString:@"xtags"]) { xtags = q.value ?: @""; break; }
     }
     NSDictionary *track = [f[@"audioTrack"] isKindOfClass:[NSDictionary class]] ? f[@"audioTrack"] : nil;
@@ -102,6 +145,26 @@ static UYTStreamFormat *UYTStreamFormatFromDict(NSDictionary *f, NSString *url, 
         sf.hasVideo = YES;
         sf.hasAudio = NO;
     }
+
+    sf.contentLength = UYTNumberValue(f[@"contentLength"]);
+    sf.lastModified = UYTStringValue(f[@"lastModified"]);
+    for (NSURLQueryItem *q in urlQuery) {
+        if (sf.contentLength <= 0 && [q.name isEqualToString:@"clen"]) sf.contentLength = q.value.longLongValue;
+        if (!sf.lastModified && [q.name isEqualToString:@"lmt"]) sf.lastModified = q.value;
+    }
+    if (sf.contentLength < 0) sf.contentLength = 0;
+    sf.width = (NSInteger)UYTNumberValue(f[@"width"]);
+    sf.height = (NSInteger)UYTNumberValue(f[@"height"]);
+    sf.fps = (NSInteger)UYTNumberValue(f[@"fps"]);
+    sf.duration = UYTNumberValue(f[@"approxDurationMs"]) / 1000.0;
+    NSDictionary *color = [f[@"colorInfo"] isKindOfClass:[NSDictionary class]] ? f[@"colorInfo"] : nil;
+    NSString *transfer = UYTStringValue(color[@"transferCharacteristics"]);
+    sf.isHDR = [UYTStringValue(f[@"qualityLabel"]) containsString:@"HDR"] ||
+               [transfer hasSuffix:@"SMPTEST2084"] || [transfer hasSuffix:@"ARIB_STD_B67"];
+    sf.isUpscaled = [[xtags componentsSeparatedByString:@":"] containsObject:@"sr=1"];
+    // Both need their pieces to be requested one by one, see process_https_formats in yt-dlp
+    sf.isSegmented = f[@"targetDurationSec"] != nil || [UYTStringValue(f[@"type"]) isEqualToString:@"FORMAT_STREAM_TYPE_OTF"];
+    sf.isProtected = [f[@"drmFamilies"] isKindOfClass:[NSArray class]] && [f[@"drmFamilies"] count] > 0;
     return sf;
 }
 
@@ -188,6 +251,8 @@ static void UYTProbeMediaURL(NSString *urlString, void (^completion)(NSInteger s
     [delegate registerCallback:completion forTaskID:task.taskIdentifier];
     [task resume];
 }
+
+static NSString *const UYTVideoDetailsKey = @"UYTVideoDetails"; // In the error of a client that has no formats
 
 static NSInteger UYTFormatContainerRank(UYTStreamFormat *f);
 static NSInteger UYTFormatCodecRank(UYTStreamFormat *f);
@@ -324,6 +389,21 @@ static void UYTRewardClient(int idx) {
         [UYTClientStrikes removeObjectForKey:@(idx)];
         [UYTClientRetryAfter removeObjectForKey:@(idx)];
         UYTLastGoodClient = idx;
+    }
+}
+
+// Takes back one strike
+static void UYTPardonClient(int idx) {
+    UYTEnsureClientHealth();
+    @synchronized(UYTClientHealthLock) {
+        NSNumber *k = @(idx);
+        NSInteger strikes = UYTClientStrikes[k].integerValue - 1;
+        if (strikes > 0) {
+            UYTClientStrikes[k] = @(strikes);
+        } else {
+            [UYTClientStrikes removeObjectForKey:k];
+            [UYTClientRetryAfter removeObjectForKey:k];
+        }
     }
 }
 
@@ -529,6 +609,7 @@ static NSArray<NSNumber *> *UYTClientOrder(void) {
             NSDictionary *json = [rawJson isKindOfClass:[NSDictionary class]] ? rawJson : nil;
             NSDictionary *streamingData = [json[@"streamingData"] isKindOfClass:[NSDictionary class]]
                 ? json[@"streamingData"] : nil;
+            UYTVideoDetails *details = UYTVideoDetailsFromResponse(json, idx);
             if (streamingData) {
                 NSArray *streams = [streamingData[@"adaptiveFormats"] isKindOfClass:[NSArray class]]
                     ? streamingData[@"adaptiveFormats"] : nil;
@@ -541,7 +622,9 @@ static NSArray<NSNumber *> *UYTClientOrder(void) {
                         NSDictionary *f = (NSDictionary *)item;
                         id rawURL = f[@"url"];
                         if ([rawURL isKindOfClass:[NSString class]] && [(NSString *)rawURL length]) {
-                            [out addObject:UYTStreamFormatFromDict(f, (NSString *)rawURL, li == 1)];
+                            UYTStreamFormat *format = UYTStreamFormatFromDict(f, (NSString *)rawURL, li == 1);
+                            format.videoDetails = details;
+                            [out addObject:format];
                             continue;
                         }
                         id rawCipher = f[@"signatureCipher"] ?: f[@"cipher"];
@@ -560,7 +643,8 @@ static NSArray<NSNumber *> *UYTClientOrder(void) {
                 completion(@[], [NSError errorWithDomain:@"UYTDownload" code:-1002 userInfo:@{
                     NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%@ returned no playable formats", clientName],
                     @"UYTHTTPStatus": @(status),
-                    @"UYTClientName": clientName
+                    @"UYTClientName": clientName,
+                    UYTVideoDetailsKey: details
                 }]);
                 return;
             }
@@ -594,7 +678,9 @@ static NSArray<NSNumber *> *UYTClientOrder(void) {
                     NSString *cipher = f[@"signatureCipher"] ?: f[@"cipher"];
                     NSString *resolved = [UYTSigDecipher resolveURLFromSignatureCipher:cipher usingPlayer:player];
                     if (!resolved.length) continue;
-                    [out addObject:UYTStreamFormatFromDict(f, resolved, isMuxed)];
+                    UYTStreamFormat *format = UYTStreamFormatFromDict(f, resolved, isMuxed);
+                    format.videoDetails = details;
+                    [out addObject:format];
                     deciphered++;
                 }
                 UYTDebugInfo(@"[UYTPipeline] deciphered %lu/%lu ciphered for %@", (unsigned long)deciphered,
@@ -783,6 +869,142 @@ static NSString *UYTFormatDesc(UYTStreamFormat *f) {
     return [NSString stringWithFormat:@"itag=%ld %@ %@ %lldkbps orig=%d drc=%d", (long)f.itag,
             f.qualityLabel.length ? f.qualityLabel : @"-", f.mimeType ?: @"-", f.bitrate / 1000,
             f.isOriginalAudio, f.isDRCAudio];
+}
+
+static UYTVideoDetails *UYTDetailsOfError(NSError *error) {
+    id details = error.userInfo[UYTVideoDetailsKey];
+    return [details isKindOfClass:[UYTVideoDetails class]] ? details : nil;
+}
+
+static BOOL UYTReasonContains(UYTVideoDetails *details, NSArray<NSString *> *words) {
+    NSString *reason = details.playabilityReason.lowercaseString;
+    for (NSString *word in words) if ([reason containsString:word]) return YES;
+    return NO;
+}
+
+// YouTube doesn't trust the connection or the client, the video itself may be fine
+static BOOL UYTIsBotCheck(UYTVideoDetails *details) {
+    return UYTReasonContains(details, @[@"not a bot"]);
+}
+
+static BOOL UYTIsRefusalOfVideo(UYTVideoDetails *details) {
+    return details.playabilityStatus && ![details.playabilityStatus isEqualToString:@"OK"] && !UYTIsBotCheck(details);
+}
+
+// No other client would answer anything else
+static BOOL UYTIsFinalRefusal(UYTVideoDetails *details) {
+    if (!UYTIsRefusalOfVideo(details)) return NO;
+    return details.isUpcoming || [details.playabilityStatus isEqualToString:@"LIVE_STREAM_OFFLINE"] ||
+           UYTReasonContains(details, @[@"private", @"removed", @"terminated", @"payment", @"member", @"country", @"live stream"]);
+}
+
+static NSInteger UYTHelpfulness(UYTVideoDetails *details) {
+    if (!details.playabilityReason) return details ? 1 : 0;
+    if (UYTIsBotCheck(details)) return 3;
+    return UYTReasonContains(details, @[@"not available", @"unavailable"]) && !UYTIsFinalRefusal(details) ? 2 : 4;
+}
+
+static BOOL UYTClientHasAllQualities(int idx) {
+    NSString *name = [UYTDownloadPipeline clientNameForIndex:idx];
+    return [name isEqualToString:@"VISIONOS"] || [name isEqualToString:@"ANDROID_VR"];
+}
+
+static NSInteger UYTBestResolution(NSArray<UYTStreamFormat *> *formats) {
+    NSInteger best = 0;
+    for (UYTStreamFormat *f in formats) best = MAX(best, UYTRequestedResolution(f.qualityLabel).integerValue);
+    return best;
+}
+
+// Always answers, and only once
++ (void)tryClient:(int)idx
+          onVideo:(NSString *)videoID
+          timeout:(NSTimeInterval)timeout
+       completion:(void (^)(NSArray<UYTStreamFormat *> *formats, NSError *error))completion {
+    NSObject *lock = [NSObject new];
+    __block BOOL isDone = NO;
+    void (^finish)(NSArray *, NSError *) = ^(NSArray *formats, NSError *error) {
+        @synchronized (lock) {
+            if (isDone) return;
+            isDone = YES;
+        }
+        completion(formats, error);
+    };
+    [self tryClient:idx onVideo:videoID progress:nil completion:finish];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        finish(@[], [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]);
+    });
+}
+
++ (void)fetchFormatsAndDetailsForVideoID:(NSString *)videoID
+                              completion:(void (^)(NSArray<UYTStreamFormat *> *, UYTVideoDetails *, NSError *))completion {
+    NSMutableArray<NSNumber *> *order = [UYTClientOrder() mutableCopy];
+    for (int idx = 0; idx < (int)UYTClientProfiles().count; idx++) {
+        if (!UYTClientHasAllQualities(idx) || UYTClientInCooldown(idx)) continue;
+        [order removeObject:@(idx)];
+        [order insertObject:@(idx) atIndex:0];
+        break;
+    }
+    UYTDebugInfo(@"[UYTPipeline] resolving %@ with details via clients: %@", videoID, [order componentsJoinedByString:@", "]);
+    [self attempt:0 order:order onVideo:videoID wasRefused:NO details:nil error:nil completion:completion];
+}
+
++ (void)attempt:(NSUInteger)n
+          order:(NSArray<NSNumber *> *)order
+        onVideo:(NSString *)videoID
+     wasRefused:(BOOL)wasRefused
+        details:(UYTVideoDetails *)lastDetails
+          error:(NSError *)lastError
+     completion:(void (^)(NSArray<UYTStreamFormat *> *, UYTVideoDetails *, NSError *))completion {
+    if (n >= order.count) {
+        completion(@[], lastDetails, lastError ?: [NSError errorWithDomain:@"UYTDownload" code:-1 userInfo:@{
+            NSLocalizedDescriptionKey: @"no client produced formats"
+        }]);
+        return;
+    }
+
+    int idx = order[n].intValue;
+    [self tryClient:idx onVideo:videoID timeout:15 completion:^(NSArray<UYTStreamFormat *> *formats, NSError *error) {
+        if (!formats.count) {
+            UYTVideoDetails *details = UYTDetailsOfError(error);
+            BOOL isRefusal = UYTIsRefusalOfVideo(details);
+            // The client itself works
+            if (isRefusal) UYTPardonClient(idx);
+            UYTVideoDetails *best = UYTHelpfulness(details) > UYTHelpfulness(lastDetails) ? details : lastDetails;
+            NSUInteger next = UYTIsFinalRefusal(details) ? order.count : n + 1;
+            [self attempt:next order:order onVideo:videoID wasRefused:wasRefused || (isRefusal && UYTClientHasAllQualities(idx))
+                  details:best error:error ?: lastError completion:completion];
+            return;
+        }
+
+        UYTRewardClient(idx);
+        UYTVideoDetails *details = formats.firstObject.videoDetails;
+        int other = -1;
+        // Only 1080p can mean that this client doesn't tell about the rest. Worth one more request, unless a client
+        // that would know has already refused this video.
+        if (!wasRefused && !UYTClientHasAllQualities(idx) && UYTBestResolution(formats) >= 1080) {
+            NSArray<NSNumber *> *tried = [order subarrayWithRange:NSMakeRange(0, n + 1)];
+            for (int i = 0; i < (int)UYTClientProfiles().count && other < 0; i++) {
+                if (!UYTClientHasAllQualities(i) || [tried containsObject:@(i)]) continue;
+                if (i == 0 || !UYTClientInCooldown(i)) other = i;
+            }
+        }
+        if (other < 0) {
+            completion(formats, details, nil);
+            return;
+        }
+        [self tryClient:other onVideo:videoID timeout:4 completion:^(NSArray<UYTStreamFormat *> *otherFormats, NSError *otherError) {
+            BOOL isBetter = UYTBestResolution(otherFormats) > UYTBestResolution(formats);
+            if (isBetter) UYTRewardClient(other);
+            UYTDebugInfo(@"[UYTPipeline] asked %@ for more than 1080p of %@: %@", [self clientNameForIndex:other], videoID,
+                         isBetter ? @"found" : @"nothing");
+            completion(isBetter ? otherFormats : formats, isBetter ? otherFormats.firstObject.videoDetails : details, nil);
+        }];
+    }];
+}
+
++ (void)mediaHostRejectedClient:(NSInteger)clientIndex {
+    if (clientIndex < 0 || clientIndex >= (NSInteger)UYTClientProfiles().count) return;
+    UYTPenalizeClient((int)clientIndex, 2);
 }
 
 @end

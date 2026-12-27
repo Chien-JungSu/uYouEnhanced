@@ -1,5 +1,6 @@
 #import "uYouPlus.h"
 #import "uYouPlusSettings.h"
+#import "UYEFeatures.h"
 
 static NSArray * const UYETweakSettingKeys = @[
     kReplaceCopyandPasteButtons, kAppTheme, kOLEDKeyboard,
@@ -43,6 +44,8 @@ static NSArray * const UYETweakSettingKeys = @[
     kHideUpcomingStreams,
     kReplaceThumbnailsWithStillFrames,
     kFloatyPivotBar,
+    kUYELiquidGlass, kUYEGlassTabBar, kUYEDownloadsTab, kUYEPlaylistButton,
+    kUYEAutoDownload, kUYEAutoDownloadAudio, kUYECellularDownload, kUYEDownloadHeight,
     @"showedWelcomeVC",
 ];
 

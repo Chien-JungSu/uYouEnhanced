@@ -260,13 +260,15 @@ static BOOL showNativeShareSheet(NSString *serializedShareEntity, UIView *source
     return YES;
 }
 
+BOOL UYTPresentDownload(NSString *text); // uYouPlus.xm
+
 %hook ELMPBShowActionSheetCommand
 - (void)executeWithCommandContext:(ELMCommandContext *)context handler:(id)handler {
     NSString *desc = [self description];
     if (IS_ENABLED(kReplaceYTDownloadWithuYou) &&
         UYTStringLooksLikeDownloadSheet(desc) &&
-        UYTPresentuYouDownloadMenu()) {
-        UYTDebugInfo(@"[uYouPlus] intercepted download action-sheet command -> uYou download menu");
+        UYTPresentDownload(desc)) {
+        UYTDebugInfo(@"[uYouPlus] intercepted download action-sheet command");
         return;
     }
     NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"serialized_share_entity: \"([^\"]+)\"" options:0 error:nil];
