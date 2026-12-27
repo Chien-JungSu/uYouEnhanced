@@ -262,7 +262,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: main/modules/ffmpeg
-          key: ffmpegkit-${{ runner.os }}-${{ runner.arch }}-v9.0.2-${{ hashFiles('main/tools/fetch-ffmpegkit.sh') }}
+          key: ffmpegkit-${{ runner.os }}-${{ runner.arch }}-v9.0.2-videotoolbox-${{ hashFiles('main/tools/fetch-ffmpegkit.sh') }}
 
       - name: Build FFmpegKit from source
         if: ${{ steps.ffmpeg_cache.outputs.cache-hit != 'true' }}
@@ -451,6 +451,39 @@ jobs:
           zip -q "../$IPA" "$PLIST" Payload/YouTube.app/*.png
           cd .. && rm -rf iconwork
           echo "Alternate icons registered into $(basename "$IPA")"
+
+      # What the downloads and their player need. Existing values of YouTube stay.
+      - name: Allow Offline Features
+        run: |
+          set -euo pipefail
+          IPA="main/packages/${{ steps.strip_ipa.outputs.final_ipa }}"
+          rm -rf plistwork && mkdir plistwork && cd plistwork
+          unzip -q "../$IPA" "Payload/YouTube.app/Info.plist"
+          PLIST="Payload/YouTube.app/Info.plist"
+          PB=/usr/libexec/PlistBuddy
+          # Saving to Photos
+          $PB -c "Add :NSPhotoLibraryAddUsageDescription string Saves the videos that you choose to Photos." "$PLIST" 2>/dev/null || true
+          # Playing in the background and Picture in Picture
+          $PB -c "Add :UIBackgroundModes array" "$PLIST" 2>/dev/null || true
+          if ! $PB -c "Print :UIBackgroundModes" "$PLIST" | grep -qw audio; then
+            $PB -c "Add :UIBackgroundModes: string audio" "$PLIST"
+          fi
+          # Saved videos in the Files app
+          for KEY in UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace; do
+            $PB -c "Set :$KEY true" "$PLIST" 2>/dev/null || $PB -c "Add :$KEY bool true" "$PLIST"
+          done
+          # Download progress on the lock screen since iOS 26
+          ID="$($PB -c "Print :CFBundleIdentifier" "$PLIST")"
+          $PB -c "Add :BGTaskSchedulerPermittedIdentifiers array" "$PLIST" 2>/dev/null || true
+          for TASK in "$ID.uye.*" "$ID.*"; do
+            $PB -c "Add :BGTaskSchedulerPermittedIdentifiers: string $TASK" "$PLIST"
+          done
+          for KEY in NSPhotoLibraryAddUsageDescription UIBackgroundModes UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace BGTaskSchedulerPermittedIdentifiers; do
+            echo "$KEY: $($PB -c "Print :$KEY" "$PLIST")"
+          done
+          plutil -lint "$PLIST"
+          zip -q "../$IPA" "$PLIST"
+          cd .. && rm -rf plistwork
 
       - name: Rebrand IPA Filename (3.0.4 -> ${{ inputs.uyou_version }})
         env:

@@ -35,6 +35,7 @@ BUILD_ARGS=(
   --target=14.0
   --enable-lib-ios-zlib
   --enable-lib-ios-libiconv
+  --enable-lib-ios-videotoolbox # Hardware encoders, for videos that the device can't play as they are
 )
 
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
